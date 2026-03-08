@@ -1,9 +1,9 @@
+require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const app = express();
 const port = process.env.PORT || 5000;
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
-require("dotenv").config();
 
 const SSLCommerzPayment = require("sslcommerz-lts");
 const axios = require("axios");
@@ -18,7 +18,7 @@ const sendSMS = async (phone, message) => {
     const senderId = process.env.REVE_SENDER_ID;
 
     const url = `https://smpp.revesms.com:7790/sendtext?apikey=${apiKey}&secretkey=${secretKey}&callerID=${encodeURIComponent(
-      senderId
+      senderId,
     )}&toUser=${phone}&messageContent=${encodeURIComponent(message)}`;
 
     // console.log("REVE FINAL URL:", url);
@@ -34,7 +34,17 @@ const sendSMS = async (phone, message) => {
   }
 };
 
-app.use(cors());
+app.use(
+  cors({
+    origin: [
+      "https://blackeye.com.bd",
+      "https://www.blackeye.com.bd",
+    ],
+    credentials: true,
+    methods: ["GET","POST","PUT","PATCH","DELETE","OPTIONS"],
+    allowedHeaders: ["Content-Type","Authorization"],
+  })
+);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -84,6 +94,7 @@ async function run() {
     const shippingCollection = database.collection("shipping");
     const incompleteOrdersCollection = database.collection("incomplete_orders");
     const gtmCollection = database.collection("gtm_settings");
+    const noticeCollection = database.collection("notice");
 
     // POST endpoint to save user data (with role)
     app.post("/users", async (req, res) => {
@@ -117,7 +128,7 @@ async function run() {
     // PATCH endpoint to update user role dynamically
     app.patch("/users/role/:id", async (req, res) => {
       const id = req.params.id;
-      const { role } = req.body;
+      const { role } = req.body; // receive new role from frontend
 
       if (!role) {
         return res.status(400).send({ message: "Role is required" });
@@ -283,7 +294,7 @@ async function run() {
       const data = req.body;
       const result = await brandsCollection.updateOne(
         { _id: new ObjectId(id) },
-        { $set: { name: data.name, logo: data.logo, status: data.status } }
+        { $set: { name: data.name, logo: data.logo, status: data.status } },
       );
       res.send(result);
     });
@@ -370,7 +381,7 @@ async function run() {
             hex: data.hex,
             status: data.status,
           },
-        }
+        },
       );
       res.send(result);
     });
@@ -580,7 +591,7 @@ async function run() {
       try {
         const result = await cartCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: updateDoc }
+          { $set: updateDoc },
         );
         res.send(result);
       } catch (error) {
@@ -632,7 +643,7 @@ async function run() {
 
           // console.log(" Pending Order SMS Sent Successfully!");
         } catch (smsErr) {
-          console.error("❌ Pending SMS sending failed:", smsErr.message);
+          console.error(" Pending SMS sending failed:", smsErr.message);
         }
 
         try {
@@ -643,7 +654,7 @@ async function run() {
               headers: {
                 Authorization: `Bearer ${process.env.BDCOURIER_API_KEY}`,
               },
-            }
+            },
           );
 
           const courierResult = courierCheckRes.data;
@@ -655,7 +666,7 @@ async function run() {
                 courierCheckStatus: "success",
                 courierCheckData: courierResult,
               },
-            }
+            },
           );
         } catch (err) {
           await ordersCollection.updateOne(
@@ -665,7 +676,7 @@ async function run() {
                 courierCheckStatus: "failed",
                 courierCheckData: err.response?.data || err.message,
               },
-            }
+            },
           );
         }
 
@@ -712,6 +723,110 @@ async function run() {
       }
     });
 
+    app.get("/orders/:id/courier-status", async (req, res) => {
+      try {
+        const id = req.params.id;
+
+        const order = await ordersCollection.findOne({
+          _id: new ObjectId(id),
+        });
+
+        if (!order || !order.courierTrackingId) {
+          return res.status(404).send({
+            success: false,
+            message: "Tracking ID not found",
+          });
+        }
+
+        if (order.courier !== "pathao") {
+          return res.status(400).send({
+            success: false,
+            message: "Courier is not Pathao",
+          });
+        }
+
+        const courier = await courierCollection.findOne({
+          courierName: "pathao",
+          status: "active",
+        });
+
+        if (!courier) {
+          return res.status(400).send({
+            success: false,
+            message: "Pathao not active",
+          });
+        }
+
+        // Get Token
+        const tokenRes = await axios.post(
+          `${courier.baseUrl}/aladdin/api/v1/issue-token`,
+          {
+            client_id: courier.clientId,
+            client_secret: courier.clientSecret,
+            username: courier.username,
+            password: courier.password,
+            grant_type: "password",
+          },
+        );
+
+        const accessToken = tokenRes.data.access_token;
+
+        //  Call Order Short Info API
+        const statusRes = await axios.get(
+          `${courier.baseUrl}/aladdin/api/v1/orders/${order.courierTrackingId}/info`,
+          {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+            },
+          },
+        );
+
+        const data = statusRes.data?.data;
+
+        const courierStatus = data?.order_status_slug;
+
+        // Update DB
+        await ordersCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              courierStatus: courierStatus,
+              courierLastUpdate: new Date(data?.updated_at),
+            },
+          },
+        );
+
+        //  Auto Mark Delivered
+        if (courierStatus?.toLowerCase() === "delivered") {
+          await ordersCollection.updateOne(
+            { _id: new ObjectId(id) },
+            {
+              $set: {
+                status: "delivered",
+                deliveredAt: new Date(),
+              },
+            },
+          );
+        }
+
+        res.send({
+          success: true,
+          courierStatus,
+          updatedAt: data?.updated_at,
+        });
+      } catch (error) {
+        console.error(
+          "PATHAO STATUS ERROR:",
+          error.response?.data || error.message,
+        );
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to fetch Pathao status",
+        });
+      }
+    });
+
     // Delete an order
     app.delete("/orders/:id", async (req, res) => {
       const id = req.params.id;
@@ -730,7 +845,7 @@ async function run() {
       const result = await incompleteOrdersCollection.updateOne(
         { sessionId: data.sessionId },
         { $set: data },
-        { upsert: true }
+        { upsert: true },
       );
 
       res.send({ success: true });
@@ -760,6 +875,96 @@ async function run() {
       res.send({ success: true, message: "Incomplete order removed" });
     });
 
+    app.patch("/orders/:id", async (req, res) => {
+      try {
+        const id = req.params.id;
+        const { cartItems, discount, shipping, shippingCost } = req.body;
+
+        const order = await ordersCollection.findOne({
+          _id: new ObjectId(id),
+        });
+
+        if (!order) {
+          return res.status(404).send({
+            success: false,
+            message: "Order not found",
+          });
+        }
+
+        const isDelivered = order.status === "delivered";
+
+        if (isDelivered) {
+          //  Handle updated & added items
+          for (const newItem of cartItems) {
+            const oldItem = order.cartItems.find(
+              (i) => i.productId === newItem.productId,
+            );
+
+            const oldQty = oldItem ? Number(oldItem.quantity) : 0;
+            const newQty = Number(newItem.quantity);
+
+            const diff = newQty - oldQty;
+
+            if (diff !== 0) {
+              await productsCollection.updateOne(
+                { _id: new ObjectId(newItem.productId) },
+                { $inc: { stock: -diff } },
+              );
+            }
+          }
+
+          //  Handle removed items
+          for (const oldItem of order.cartItems) {
+            const stillExists = cartItems.find(
+              (i) => i.productId === oldItem.productId,
+            );
+
+            if (!stillExists) {
+              await productsCollection.updateOne(
+                { _id: new ObjectId(oldItem.productId) },
+                { $inc: { stock: Number(oldItem.quantity) } },
+              );
+            }
+          }
+        }
+
+        //  Recalculate
+        const subtotal = cartItems.reduce(
+          (sum, item) => sum + item.price * item.quantity,
+          0,
+        );
+
+        const total =
+          subtotal + Number(shippingCost || 0) - Number(discount || 0);
+
+        await ordersCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              cartItems,
+              subtotal,
+              discount: Number(discount || 0),
+              shipping,
+              shippingCost: Number(shippingCost || 0),
+              total,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        res.send({
+          success: true,
+          message: "Order updated successfully",
+        });
+      } catch (error) {
+        console.error(error);
+        res.status(500).send({
+          success: false,
+          message: "Update failed",
+        });
+      }
+    });
+
     // Update order status & adjust stock
     app.patch("/orders/:id/status", async (req, res) => {
       // console.log(" ORDER STATUS API HIT");
@@ -778,7 +983,7 @@ async function run() {
 
         await ordersCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: { status: status } }
+          { $set: { status: status } },
         );
 
         let smsText = "";
@@ -817,17 +1022,17 @@ async function run() {
             if (status === "delivered" && prevStatus !== "delivered") {
               await productsCollection.updateOne(
                 { _id: productId },
-                { $inc: { stock: -qty } }
+                { $inc: { stock: -qty } },
               );
             } else if (status === "returned" && prevStatus === "delivered") {
               await productsCollection.updateOne(
                 { _id: productId },
-                { $inc: { stock: qty } }
+                { $inc: { stock: qty } },
               );
             } else if (status === "cancelled" && prevStatus !== "delivered") {
               await productsCollection.updateOne(
                 { _id: productId },
-                { $inc: { stock: qty } }
+                { $inc: { stock: qty } },
               );
             }
           }
@@ -860,7 +1065,7 @@ async function run() {
 
         await ordersCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: { returnDate: new Date(returnDate), returnReason } }
+          { $set: { returnDate: new Date(returnDate), returnReason } },
         );
 
         res.send({ success: true, message: "Return info updated" });
@@ -930,7 +1135,7 @@ async function run() {
               courierStatus: "assigning",
               courierTrackingId: null,
             },
-          }
+          },
         );
         // console.log("Order updated as assigning");
 
@@ -955,7 +1160,7 @@ async function run() {
               username: courier.username,
               password: courier.password,
               grant_type: "password",
-            }
+            },
           );
           // console.log("Token received:", tokenRes.data);
           return tokenRes.data.access_token;
@@ -1013,7 +1218,7 @@ async function run() {
                   status: "shipped",
                   shippedAt: new Date(),
                 },
-              }
+              },
             );
             // console.log("Tracking ID:", trackingId);
 
@@ -1032,7 +1237,7 @@ async function run() {
                   courierStatus: "failed",
                   courierError: err.response?.data || err.message,
                 },
-              }
+              },
             );
 
             return res.send({
@@ -1069,7 +1274,7 @@ async function run() {
                   courierStatus: "placed",
                   courierTrackingId: trackingId,
                 },
-              }
+              },
             );
 
             return res.send({
@@ -1084,7 +1289,7 @@ async function run() {
                   courierStatus: "failed",
                   courierError: err.response?.data || err.message,
                 },
-              }
+              },
             );
 
             return res.send({
@@ -1121,7 +1326,7 @@ async function run() {
                   courierStatus: "placed",
                   courierTrackingId: trackingId,
                 },
-              }
+              },
             );
 
             return res.send({
@@ -1136,7 +1341,7 @@ async function run() {
                   courierStatus: "failed",
                   courierError: err.response?.data || err.message,
                 },
-              }
+              },
             );
 
             return res.send({
@@ -1171,7 +1376,7 @@ async function run() {
 
         await courierCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: { status } }
+          { $set: { status } },
         );
 
         res.send({
@@ -1217,7 +1422,7 @@ async function run() {
           },
           {
             $set: { status: "inactive" },
-          }
+          },
         );
 
         const status = req.query.status;
@@ -1255,7 +1460,7 @@ async function run() {
 
         const result = await couponsCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: updateData }
+          { $set: updateData },
         );
 
         res.send(result);
@@ -1319,7 +1524,7 @@ async function run() {
         const eligibleProductIds = (coupon.productIds || []).map(String);
 
         const eligibleItems = cartItems.filter((item) =>
-          eligibleProductIds.includes(String(item.productId))
+          eligibleProductIds.includes(String(item.productId)),
         );
 
         if (eligibleItems.length === 0) {
@@ -1451,18 +1656,18 @@ async function run() {
                 payment: "online",
                 paidAt: new Date(),
               },
-            }
+            },
           );
         } else {
           await ordersCollection.updateOne(
             { tran_id },
-            { $set: { paymentStatus: "failed" } }
+            { $set: { paymentStatus: "failed" } },
           );
         }
 
         // Redirect frontend to success page
         res.redirect(
-          `http://localhost:5173/payment-success?tran_id=${tran_id}`
+          `http://localhost:5173/payment-success?tran_id=${tran_id}`,
         );
       } catch (err) {
         console.error("Payment Success Error:", err);
@@ -1474,7 +1679,7 @@ async function run() {
       const { tran_id } = req.body;
       await ordersCollection.updateOne(
         { tran_id },
-        { $set: { paymentStatus: "failed" } }
+        { $set: { paymentStatus: "failed" } },
       );
       res.redirect("http://localhost:5173/payment-fail");
     });
@@ -1483,7 +1688,7 @@ async function run() {
       const { tran_id } = req.body;
       await ordersCollection.updateOne(
         { tran_id },
-        { $set: { paymentStatus: "cancelled" } }
+        { $set: { paymentStatus: "cancelled" } },
       );
       res.redirect("http://localhost:5173/payment-cancel");
     });
@@ -1517,7 +1722,7 @@ async function run() {
       try {
         const result = await posCartCollection.updateOne(
           { _id: new ObjectId(req.params.id) },
-          { $set: { quantity } }
+          { $set: { quantity } },
         );
         res.send(result);
       } catch (error) {
@@ -1554,7 +1759,7 @@ async function run() {
         for (const item of order.cartItems) {
           await productsCollection.updateOne(
             { _id: new ObjectId(item.productId) },
-            { $inc: { stock: -Number(item.quantity) } }
+            { $inc: { stock: -Number(item.quantity) } },
           );
         }
 
@@ -1611,7 +1816,7 @@ async function run() {
         // Last order by phone
         const lastOrder = await posOrdersCollection.findOne(
           { "customer.phone": cleanPhone },
-          { sort: { createdAt: -1 } }
+          { sort: { createdAt: -1 } },
         );
 
         if (!lastOrder) {
@@ -1647,6 +1852,70 @@ async function run() {
       }
     });
 
+    app.patch("/pos/orders/:id", async (req, res) => {
+      try {
+        const id = req.params.id;
+        const updatedData = { ...req.body };
+
+        //  Remove immutable fields
+        delete updatedData._id;
+        delete updatedData.createdAt;
+
+        const existingOrder = await posOrdersCollection.findOne({
+          _id: new ObjectId(id),
+        });
+
+        if (!existingOrder) {
+          return res.status(404).send({ message: "Order not found" });
+        }
+
+        //  Restore old stock
+        for (const item of existingOrder.cartItems) {
+          await productsCollection.updateOne(
+            { _id: new ObjectId(item.productId) },
+            { $inc: { stock: Number(item.quantity) } },
+          );
+        }
+
+        //  Deduct new stock
+        for (const item of updatedData.cartItems) {
+          await productsCollection.updateOne(
+            { _id: new ObjectId(item.productId) },
+            { $inc: { stock: -Number(item.quantity) } },
+          );
+        }
+
+        //  Recalculate
+        const subtotal = updatedData.cartItems.reduce(
+          (sum, item) => sum + item.price * item.quantity,
+          0,
+        );
+
+        const total =
+          subtotal +
+          Number(updatedData.shippingCharge || 0) -
+          Number(updatedData.discount || 0) +
+          Number(updatedData.tax || 0);
+
+        await posOrdersCollection.updateOne(
+          { _id: new ObjectId(id) },
+          {
+            $set: {
+              ...updatedData,
+              subtotal,
+              total,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        res.send({ success: true });
+      } catch (error) {
+        console.error(error);
+        res.status(500).send({ message: "Failed to update POS order" });
+      }
+    });
+
     // Return POS order
     app.patch("/pos/orders/:id/return", async (req, res) => {
       try {
@@ -1663,14 +1932,14 @@ async function run() {
         for (const item of order.cartItems) {
           await productsCollection.updateOne(
             { _id: new ObjectId(item.productId) },
-            { $inc: { stock: Number(item.quantity) } }
+            { $inc: { stock: Number(item.quantity) } },
           );
         }
 
         // Mark order as returned
         await posOrdersCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: { isReturned: true, returnedAt: new Date() } }
+          { $set: { isReturned: true, returnedAt: new Date() } },
         );
 
         res.send({
@@ -1730,7 +1999,7 @@ async function run() {
               courierStatus: "assigning",
               courierTrackingId: null,
             },
-          }
+          },
         );
 
         let trackingId = null;
@@ -1750,7 +2019,7 @@ async function run() {
               username: courier.username,
               password: courier.password,
               grant_type: "password",
-            }
+            },
           );
 
           const accessToken = tokenRes.data.access_token;
@@ -1777,7 +2046,7 @@ async function run() {
             payload,
             {
               headers: { Authorization: `Bearer ${accessToken}` },
-            }
+            },
           );
 
           trackingId =
@@ -1800,7 +2069,7 @@ async function run() {
             payload,
             {
               headers: { apiKey: courier.apiKey },
-            }
+            },
           );
 
           trackingId = resAPI.data?.consignment_id;
@@ -1820,7 +2089,7 @@ async function run() {
             payload,
             {
               headers: { "API-KEY": courier.apiKey },
-            }
+            },
           );
 
           trackingId = resAPI.data?.data?.tracking_code;
@@ -1836,7 +2105,7 @@ async function run() {
               specialInstruction,
               shippedAt: new Date(),
             },
-          }
+          },
         );
 
         try {
@@ -1860,7 +2129,7 @@ async function run() {
 
           await sendSMS(smsPhone, smsText);
 
-          console.log(" POS courier SMS sent");
+          // console.log("✅ POS courier SMS sent");
         } catch (smsErr) {
           console.error(" POS courier SMS failed:", smsErr.message);
         }
@@ -1978,9 +2247,8 @@ async function run() {
     // Add Expense Category
     app.post("/expense-categories", async (req, res) => {
       const expenseCategory = req.body;
-      const result = await expenseCategoriesCollection.insertOne(
-        expenseCategory
-      );
+      const result =
+        await expenseCategoriesCollection.insertOne(expenseCategory);
       res.send(result);
     });
 
@@ -2012,7 +2280,7 @@ async function run() {
               name: updatedData.name,
               status: updatedData.status,
             },
-          }
+          },
         );
 
         if (result.modifiedCount > 0) {
@@ -2075,7 +2343,7 @@ async function run() {
 
         const result = await expensesCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: updatedExpense }
+          { $set: updatedExpense },
         );
 
         res.send(result);
@@ -2119,7 +2387,7 @@ async function run() {
 
         const total = expenses.reduce(
           (sum, e) => sum + Number(e.price || 0),
-          0
+          0,
         );
 
         if (startDate && endDate) {
@@ -2139,7 +2407,7 @@ async function run() {
         const yesterday = expenses
           .filter(
             (e) =>
-              new Date(e.date).toDateString() === yesterdayDate.toDateString()
+              new Date(e.date).toDateString() === yesterdayDate.toDateString(),
           )
           .reduce((sum, e) => sum + Number(e.price || 0), 0);
 
@@ -2157,7 +2425,7 @@ async function run() {
           .filter(
             (e) =>
               new Date(e.date) >= prevWeekStart &&
-              new Date(e.date) < prevWeekEnd
+              new Date(e.date) < prevWeekEnd,
           )
           .reduce((sum, e) => sum + Number(e.price || 0), 0);
 
@@ -2165,7 +2433,7 @@ async function run() {
           .filter(
             (e) =>
               new Date(e.date).getMonth() === now.getMonth() &&
-              new Date(e.date).getFullYear() === now.getFullYear()
+              new Date(e.date).getFullYear() === now.getFullYear(),
           )
           .reduce((sum, e) => sum + Number(e.price || 0), 0);
 
@@ -2173,7 +2441,7 @@ async function run() {
           .filter(
             (e) =>
               new Date(e.date).getMonth() === now.getMonth() - 1 &&
-              new Date(e.date).getFullYear() === now.getFullYear()
+              new Date(e.date).getFullYear() === now.getFullYear(),
           )
           .reduce((sum, e) => sum + Number(e.price || 0), 0);
 
@@ -2199,10 +2467,11 @@ async function run() {
         const pipeline = [
           {
             $group: {
-              _id: "$email",
+              _id: { $ifNull: ["$phone", "$email"] }, // phone priority, email fallback
               name: { $first: "$fullName" },
-              district: { $first: "$district" },
+              email: { $first: "$email" },
               phone: { $first: "$phone" },
+              district: { $first: "$district" },
               totalOrders: { $sum: 1 },
               totalSpend: { $sum: "$total" },
               lastOrder: { $max: "$createdAt" },
@@ -2242,12 +2511,11 @@ async function run() {
         const damageProduct = req.body;
         const { productId, quantity } = damageProduct;
 
-        const damageResult = await damageProductsCollection.insertOne(
-          damageProduct
-        );
+        const damageResult =
+          await damageProductsCollection.insertOne(damageProduct);
         const stockUpdate = await productsCollection.updateOne(
           { _id: new ObjectId(productId) },
-          { $inc: { stock: -Number(quantity) } }
+          { $inc: { stock: -Number(quantity) } },
         );
 
         res.send({ damageResult, stockUpdate });
@@ -2296,7 +2564,7 @@ async function run() {
         const updateDoc = { $set: updatedProduct };
         const result = await damageProductsCollection.updateOne(
           filter,
-          updateDoc
+          updateDoc,
         );
 
         if (updatedProduct.productId && updatedProduct.quantity !== undefined) {
@@ -2307,7 +2575,7 @@ async function run() {
             // Update stock accordingly
             await productsCollection.updateOne(
               { _id: new ObjectId(updatedProduct.productId) },
-              { $inc: { stock: -diff } }
+              { $inc: { stock: -diff } },
             );
           }
         }
@@ -2376,7 +2644,7 @@ async function run() {
               returnReason,
               returnedAt: returnDate ? new Date(returnDate) : new Date(),
             },
-          }
+          },
         );
 
         if (result.modifiedCount === 0) {
@@ -2426,7 +2694,7 @@ async function run() {
       const updateData = req.body;
       const result = await sliderCollection.updateOne(
         { _id: new ObjectId(id) },
-        { $set: updateData }
+        { $set: updateData },
       );
       res.send(result);
     });
@@ -2470,7 +2738,7 @@ async function run() {
         const result = await footerCollection.findOneAndUpdate(
           { _id: new ObjectId(id) },
           { $set: req.body },
-          { returnDocument: "after" }
+          { returnDocument: "after" },
         );
         res.send(result.value);
       } catch (err) {
@@ -2508,7 +2776,7 @@ async function run() {
               ...cat,
               subcategories: subs,
             };
-          })
+          }),
         );
 
         res.send(categoriesWithSub);
@@ -2557,7 +2825,7 @@ async function run() {
       try {
         const result = await offerCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: updateData }
+          { $set: updateData },
         );
         res.send(result);
       } catch (err) {
@@ -2597,7 +2865,7 @@ async function run() {
         if (existing) {
           await courierCollection.updateOne(
             { courierName: data.courierName },
-            { $set: data }
+            { $set: data },
           );
         } else {
           await courierCollection.insertOne(data);
@@ -2824,7 +3092,7 @@ async function run() {
         const updateData = req.body;
         const result = await policiesCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: updateData }
+          { $set: updateData },
         );
         res.send(result);
       } catch (err) {
@@ -2888,7 +3156,7 @@ async function run() {
 
         const result = await landingPagesCollection.updateOne(
           { _id: new ObjectId(id) },
-          { $set: updateData }
+          { $set: updateData },
         );
         res.send(result);
       } catch (err) {
@@ -2926,7 +3194,7 @@ async function run() {
         const result = await shippingCollection.updateOne(
           filter,
           updateDoc,
-          options
+          options,
         );
 
         res.send({
@@ -2960,7 +3228,7 @@ async function run() {
         const result = await gtmCollection.updateOne(
           filter,
           updateDoc,
-          options
+          options,
         );
 
         res.send({
@@ -2976,6 +3244,40 @@ async function run() {
     app.get("/gtm", async (req, res) => {
       const gtm = await gtmCollection.findOne({});
       res.send(gtm);
+    });
+
+    app.post("/notice", async (req, res) => {
+      try {
+        const { title, description, buttonText, delay, isActive } = req.body;
+
+        const filter = {};
+        const updateDoc = {
+          $set: {
+            title,
+            description,
+            buttonText,
+            delay: Number(delay) || 3000,
+            isActive: Boolean(isActive),
+          },
+        };
+
+        const options = { upsert: true };
+
+        const result = await noticeCollection.updateOne(
+          filter,
+          updateDoc,
+          options,
+        );
+
+        res.send({ success: true, result });
+      } catch (error) {
+        res.status(500).send({ success: false, message: error.message });
+      }
+    });
+
+    app.get("/notice", async (req, res) => {
+      const notice = await noticeCollection.findOne({});
+      res.send(notice);
     });
 
     // await client.db("admin").command({ ping: 1 });
